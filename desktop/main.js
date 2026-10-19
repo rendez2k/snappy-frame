@@ -42,7 +42,7 @@ const DEFAULTS = {
   hideOwn: true,                                   // keep Snappy's own floating windows out of the shot
   ocrEngine: 'windows',                            // 'windows' (local, private) | 'claude' (cloud, best)
   anthropicKey: '',                                // BYOK for the Claude OCR engine
-  ocrModel: 'claude-opus-5',                       // which Claude model reads the image
+  ocrModel: 'claude-opus-5-5',                     // which Claude model reads the image
   shelf: true,                                     // collect this session's snaps in a draggable shelf
   shelfAutoShow: true,                             // pop the shelf up on each capture
   shelfPos: null,                                  // {x,y} the shelf was last dragged to
@@ -64,7 +64,12 @@ const DEFAULTS = {
 };
 let settings = { ...DEFAULTS };
 
-function loadSettings(){ try{ settings = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(SETTINGS_PATH(), 'utf8')) }; }catch(e){ settings = { ...DEFAULTS }; } }
+function loadSettings(){
+  try{ settings = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(SETTINGS_PATH(), 'utf8')) }; }catch(e){ settings = { ...DEFAULTS }; }
+  // The settings file stores every key, so the old built-in OCR model stuck
+  // even after the default moved on. Upgrade it only if it is still that default.
+  if(settings.ocrModel === 'claude-opus-5') settings.ocrModel = DEFAULTS.ocrModel;
+}
 function saveSettings(){ try{ fs.mkdirSync(path.dirname(SETTINGS_PATH()), { recursive:true }); fs.writeFileSync(SETTINGS_PATH(), JSON.stringify(settings, null, 2)); }catch(e){ console.error(e); } }
 function ensureFolder(){ try{ fs.mkdirSync(settings.saveFolder, { recursive:true }); }catch(e){} }
 // What a renderer is allowed to see. The sealed Google refresh token never
@@ -1429,6 +1434,25 @@ function openWith(file){
   });
 }
 // Right-click a tile: the actions the hover buttons don't have room for.
+// Read the text out of a shelf snap onto the clipboard. Claude is offered
+// explicitly even when Windows OCR is the default, because it is the one that
+// copes with small, stylised or messy text; without a key the item says so and
+// opens Settings instead of failing.
+function textMenuItems(load){
+  const hasKey = !!(settings.anthropicKey || '').trim();
+  const viaClaude = () => {
+    if(!hasKey){ openSettings(); try{ new Notification({ title:'Snappy Snap — Claude needs a key',
+      body:'Add an Anthropic API key under “Copy text engine” in Settings, then try again.' }).show(); }catch(e2){} return; }
+    const im = load(); if(!im) return;
+    try{ new Notification({ title:'Snappy Snap', body:'Reading the text with Claude…' }).show(); }catch(e2){}
+    deliverOcr(im, { engine:'claude' });
+  };
+  if(settings.ocrEngine === 'claude') return [{ label: 'Copy text  (Claude)', click: viaClaude }];
+  return [
+    { label: 'Copy text', click: () => { const im = load(); if(im) deliverOcr(im, { engine:'windows' }); } },
+    { label: hasKey ? 'Copy text with Claude' : 'Copy text with Claude…  (add a key)', click: viaClaude },
+  ];
+}
 ipcMain.on('shelf:menu', (e, i) => {
   const it = shelf[i]; if(!it) return;
   if(it.clip || isClip(it.file)){                    // a video: the picture actions don't apply
@@ -1451,6 +1475,8 @@ ipcMain.on('shelf:menu', (e, i) => {
     { label: 'Pin on top', click: () => { const im = load(); if(im) openPin(im); } },
     { label: 'Send to idea board', click: () => { const im = load(); if(im) sendToBoard(im, { title: it.name }); } },
     { label: 'Upload to Google Photos', click: () => { const im = load(); if(im) sendToPhotos(im, { name: it.name }); } },
+    { type: 'separator' },
+    ...textMenuItems(load),
     { type: 'separator' },
     { label: 'Combine with others…', click: () => openCombine() },
     { type: 'separator' },
@@ -1781,11 +1807,17 @@ async function ocrViaClaude(image){
       feed = image.resize({ width: Math.round(sz.width * k), height: Math.round(sz.height * k), quality: 'best' });
     }
   }catch(e){}
-  const res = await client.messages.create({
-    model: settings.ocrModel || 'claude-opus-5',
+  const model = settings.ocrModel || DEFAULTS.ocrModel;
+  // A safety classifier can occasionally decline an image; on the models that
+  // support it, let the API re-run the request on its recommended fallback
+  // model instead of returning nothing.
+  const withFallback = /^claude-(opus-5|opus-5-5|fable-5-1|sonnet-5-5)$/.test(model);
+  const res = await client.beta.messages.create({
+    model,
     max_tokens: 8000,
     // A transcription needs no deliberation; low effort keeps it quick and cheap.
     output_config: { effort: 'low' },
+    ...(withFallback ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' } : {}),
     messages: [{ role: 'user', content: [
       { type: 'image', source: { type: 'base64', media_type: 'image/png', data: feed.toPNG().toString('base64') } },
       { type: 'text', text: OCR_PROMPT },
@@ -1795,10 +1827,13 @@ async function ocrViaClaude(image){
   return res.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
 }
 
-async function deliverOcr(image){
+// opts.engine overrides the Settings choice for this one read (the shelf's
+// "Copy text with Claude" on an image that was taken with Windows OCR on).
+async function deliverOcr(image, opts){
+  const engine = (opts && opts.engine) || settings.ocrEngine;
   try{
     let raw = '', via = 'Windows';
-    if(settings.ocrEngine === 'claude'){
+    if(engine === 'claude'){
       try{ raw = await ocrViaClaude(image); via = 'Claude'; }
       catch(err){
         // Never lose the grab to a cloud failure — fall back to the local engine

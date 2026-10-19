@@ -1,6 +1,6 @@
 # Snappy Snap — every shortcut
 
-Version 0.29.1. Everything in the first table is editable in **Settings…**
+Version 0.30.0. Everything in the first table is editable in **Settings…**
 (tray icon → Settings). The rest are fixed.
 
 On a Mac build, `Ctrl` means `Cmd`.
@@ -171,7 +171,7 @@ Mouse only.
 | *drag a thumbnail out* | Drop the real file into any app that takes one |
 | *drag the header* | Move the shelf, including onto another monitor |
 | *double-click a thumbnail* | Show that file in Explorer |
-| *right-click a thumbnail* | Share link, copy, pin on top, send to idea board, upload to Google Photos, combine with others, open with, show in folder, remove |
+| *right-click a thumbnail* | Share link, copy, pin on top, send to idea board, upload to Google Photos, **copy text** (Windows OCR) or **copy text with Claude**, combine with others, open with, show in folder, remove |
 | *middle-click a thumbnail* | Remove it from the shelf |
 | **S** button | Cycle the thumbnail size: small, medium, large |
 | 🔓 button | Lock the shelf so it cannot be dragged |
