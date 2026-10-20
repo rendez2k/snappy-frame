@@ -86,4 +86,12 @@ contextBridge.exposeInMainWorld('snap', {
   recbarOnState: (cb) => ipcRenderer.on('recbar:state', (e, st) => cb(st)),
   recbarStop: () => ipcRenderer.send('recbar:stop'),
   recbarCancel: () => ipcRenderer.send('recbar:cancel'),
+  recbarLimit: () => ipcRenderer.send('recbar:limit'),
+  recOnLimit: (cb) => ipcRenderer.on('rec:limit', (e, ms) => cb(ms)),
+  // clip trimmer
+  trimLoad: () => ipcRenderer.invoke('trim:load'),
+  trimSave: (res) => ipcRenderer.send('trim:save', res),
+  trimKeep: () => ipcRenderer.send('trim:keep'),
+  trimDiscard: () => ipcRenderer.send('trim:discard'),
+  trimAlways: (on) => ipcRenderer.send('trim:always', on),
 });

@@ -68,7 +68,7 @@
       tick = setInterval(() => {
         const ms = Date.now() - startAt;
         window.snap.recTick(ms);
-        if(ms >= j.maxMs) stop();
+        if(ms >= job.maxMs) stop();
       }, 200);
     }catch(err){
       try{ if(stream) stream.getTracks().forEach(t => t.stop()); }catch(e){}
@@ -77,6 +77,7 @@
   });
   function stop(){ if(rec && rec.state !== 'inactive') rec.stop(); }
   window.snap.recOnStop(() => stop());
+  window.snap.recOnLimit((ms) => { if(job) job.maxMs = ms; });
   window.snap.recOnCancel(() => { cancelled = true; stop(); });
 })();
 </script>

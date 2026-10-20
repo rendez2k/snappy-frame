@@ -1,0 +1,240 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Trim clip — Snappy Snap</title>
+<style>
+  :root{--bg:#12141b;--panel:#171a22;--line:#2b3040;--ink:#e7e9ef;--mut:#9aa0b0;--acc:#6d5efc;--sel:rgba(109,94,252,.18);}
+  *{box-sizing:border-box;}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,"Segoe UI",Roboto,sans-serif;user-select:none;-webkit-user-select:none;overflow:hidden;}
+  body{display:flex;flex-direction:column;padding:14px;gap:12px;}
+  #stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#0a0b10;border:1px solid var(--line);border-radius:10px;overflow:hidden;position:relative}
+  video{max-width:100%;max-height:100%;display:block;background:#000}
+  #busy{position:absolute;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:rgba(10,11,16,.82);font-size:13px}
+  #busy.on{display:flex}
+  #busy .pb{width:220px;height:4px;border-radius:4px;background:var(--line);overflow:hidden}
+  #busy .pb i{display:block;height:100%;width:0;background:var(--acc)}
+
+  #tl{position:relative;height:64px;border-radius:8px;background:#0a0b10;border:1px solid var(--line);cursor:pointer;touch-action:none}
+  #strip{position:absolute;inset:0;display:flex;overflow:hidden;border-radius:7px;opacity:.9}
+  #strip canvas{flex:1;min-width:0;height:100%;object-fit:cover}
+  .dim{position:absolute;top:0;bottom:0;background:rgba(10,11,16,.72);pointer-events:none}
+  #sel{position:absolute;top:-1px;bottom:-1px;border:2px solid var(--acc);border-radius:6px;pointer-events:none;box-shadow:0 0 0 1px rgba(0,0,0,.4)}
+  .h{position:absolute;top:-4px;bottom:-4px;width:14px;margin-left:-7px;border-radius:5px;background:var(--acc);cursor:ew-resize;
+    display:flex;align-items:center;justify-content:center;z-index:3}
+  .h::after{content:'';width:2px;height:18px;border-radius:2px;background:rgba(255,255,255,.85)}
+  #ph{position:absolute;top:-6px;bottom:-6px;width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 4px rgba(0,0,0,.6);z-index:2;pointer-events:none}
+
+  .row{display:flex;align-items:center;gap:10px}
+  #play{width:36px;height:32px;border-radius:8px;border:1px solid var(--line);background:#232734;color:var(--ink);font-size:13px;cursor:pointer}
+  #times{font:600 12.5px/1.3 ui-monospace,Consolas,monospace;color:var(--mut)}
+  #times b{color:var(--ink)}
+  .sp{flex:1}
+  .btn{height:32px;padding:0 14px;border-radius:8px;border:1px solid var(--line);background:#232734;color:var(--ink);font:600 12.5px/1 inherit;cursor:pointer}
+  .btn:hover{border-color:#48506a}
+  .btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+  .btn.danger:hover{border-color:#ff6b6b;color:#ff9b9b}
+  .btn:disabled{opacity:.5;cursor:default}
+  #hint{font-size:11px;color:var(--mut)}
+  #hint kbd{font:600 10.5px ui-monospace,Consolas,monospace;border:1px solid var(--line);border-radius:4px;padding:0 4px;color:var(--ink)}
+  label.chk{font-size:11.5px;color:var(--mut);display:flex;align-items:center;gap:6px;cursor:pointer}
+</style>
+</head>
+<body>
+  <div id="stage"><video id="v" muted playsinline></video>
+    <div id="busy"><span id="busyT">Loading…</span><div class="pb"><i id="busyP"></i></div></div></div>
+  <div id="tl">
+    <div id="strip"></div>
+    <div class="dim" id="dimL"></div><div class="dim" id="dimR"></div>
+    <div id="sel"></div>
+    <div class="h" id="hIn" title="Start — drag, or press I at the playhead"></div>
+    <div class="h" id="hOut" title="End — drag, or press O at the playhead"></div>
+    <div id="ph"></div>
+  </div>
+  <div class="row">
+    <button id="play" title="Play the selection (Space)">▶</button>
+    <span id="times"></span>
+    <span class="sp"></span>
+    <label class="chk" title="Turn off to skip this window after recording; you can still trim from the shelf's right-click menu">
+      <input type="checkbox" id="always"> Open after every recording</label>
+  </div>
+  <div class="row">
+    <span id="hint"><kbd>Space</kbd> play · <kbd>I</kbd> / <kbd>O</kbd> set start / end · <kbd>←</kbd> <kbd>→</kbd> one frame (<kbd>Shift</kbd> 1s) · <kbd>Enter</kbd> save</span>
+    <span class="sp"></span>
+    <button class="btn danger" id="discard" title="Delete this clip (it goes to the Recycle Bin)">Delete clip</button>
+    <button class="btn" id="keep" title="Keep the whole clip as it is (Esc)">Keep full</button>
+    <button class="btn primary" id="save">Save trimmed</button>
+  </div>
+
+<script type="module">
+import { Input, BlobSource, BufferSource, ALL_FORMATS, Output, BufferTarget, Mp4OutputFormat, WebMOutputFormat, Conversion, CanvasSink,
+  EncodedPacketSink, EncodedVideoPacketSource } from './node_modules/mediabunny/dist/bundles/mediabunny.min.mjs';
+
+const $ = id => document.getElementById(id);
+const v = $('v'), tl = $('tl');
+const FRAME = 1 / 30;
+let dur = 0, a = 0, b = 0, ext = 'mp4', blob = null, busy = false, loopRaf = 0;
+
+const fmt = s => { s = Math.max(0, s); const m = Math.floor(s / 60), r = s - m * 60; return m + ':' + r.toFixed(1).padStart(4, '0'); };
+const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+function setBusy(on, text, p){ busy = on; $('busy').classList.toggle('on', on); if(text) $('busyT').textContent = text;
+  $('busyP').style.width = ((p || 0) * 100).toFixed(1) + '%'; ['save','keep','discard'].forEach(id => $(id).disabled = on); }
+
+function paint(){
+  const pc = t => (dur ? t / dur * 100 : 0) + '%';
+  $('hIn').style.left = pc(a); $('hOut').style.left = pc(b);
+  $('sel').style.left = pc(a); $('sel').style.width = (dur ? (b - a) / dur * 100 : 0) + '%';
+  $('dimL').style.left = '0'; $('dimL').style.width = pc(a);
+  $('dimR').style.left = pc(b); $('dimR').style.right = '0';
+  $('ph').style.left = pc(v.currentTime || 0);
+  const full = a <= 0.001 && b >= dur - 0.001;
+  $('times').innerHTML = `<b>${fmt(a)}</b> – <b>${fmt(b)}</b> · ${(b - a).toFixed(1)}s` + (full ? ' (whole clip)' : ` of ${dur.toFixed(1)}s`);
+  $('save').textContent = full ? 'Done' : 'Save trimmed';
+}
+function seek(t){ v.currentTime = clamp(t, 0, dur); paint(); }
+
+// Chromium's MediaRecorder MP4 stores H.264 frames Annex-B framed (start codes) even though the
+// avcC box says length-prefixed. Players shrug, but mediabunny's keyframe check reads garbage, finds
+// no keyframe and the conversion silently writes an empty file. So rewrap the frames before trimming.
+function isAvcc(d){ let o = 0; while(o + 4 <= d.length){ const n = ((d[o] << 24) | (d[o+1] << 16) | (d[o+2] << 8) | d[o+3]) >>> 0; if(n < 1) return false; o += 4 + n; } return o === d.length; }
+function toAvcc(d){
+  if(isAvcc(d)) return d;
+  const nals = []; let s = -1;
+  for(let i = 0; i + 2 < d.length; i++){
+    if(d[i] === 0 && d[i+1] === 0 && d[i+2] === 1){
+      if(s >= 0){ let e = i; while(e > s && d[e-1] === 0) e--; nals.push(d.subarray(s, e)); }
+      s = i + 3; i += 2;
+    }
+  }
+  if(s < 0) return d;
+  nals.push(d.subarray(s));
+  const out = new Uint8Array(nals.reduce((n, x) => n + 4 + x.length, 0)); let o = 0;
+  for(const x of nals){ new DataView(out.buffer).setUint32(o, x.length); out.set(x, o + 4); o += 4 + x.length; }
+  return out;
+}
+async function cleanInput(input){
+  const track = await input.getPrimaryVideoTrack();
+  if(!track || track.codec !== 'avc') return input;
+  const sink = new EncodedPacketSink(track);
+  const first = await sink.getFirstPacket(); if(!first || isAvcc(first.data)) return input;
+  const out = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target: new BufferTarget() });
+  const src = new EncodedVideoPacketSource('avc'); out.addVideoTrack(src); await out.start();
+  const meta = { decoderConfig: await track.getDecoderConfig() };
+  for await (const p of sink.packets()) await src.add(p.clone({ data: toAvcc(p.data) }), meta);
+  await out.finalize();
+  return new Input({ source: new BufferSource(out.target.buffer), formats: ALL_FORMATS });
+}
+
+// ---- load ------------------------------------------------------------------
+setBusy(true, 'Loading…');
+const job = await window.snap.trimLoad();
+ext = job.ext; $('always').checked = job.always;
+blob = new Blob([job.bytes], { type: ext === 'webm' ? 'video/webm' : 'video/mp4' });
+v.src = URL.createObjectURL(blob);
+const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+// The container's own duration is exact even where <video> reports Infinity
+// (a MediaRecorder WebM has none in its header).
+dur = await input.computeDuration();
+a = 0; b = dur;
+paint(); setBusy(false);
+v.addEventListener('timeupdate', paint);
+v.addEventListener('loadeddata', () => { v.currentTime = 0.001; });
+
+// filmstrip: a dozen frames across the clip, decoded straight from the file
+(async () => {
+  try{
+    const track = await input.getPrimaryVideoTrack(); if(!track) return;
+    const n = 12, h = 62, w = Math.round(h * track.displayWidth / track.displayHeight);
+    const sink = new CanvasSink(track, { width: w * 2, height: h * 2, fit: 'cover' });
+    const ts = Array.from({ length: n }, (_, i) => (i + 0.5) * dur / n);
+    for await (const wc of sink.canvasesAtTimestamps(ts)){
+      const c = document.createElement('canvas'); c.width = w * 2; c.height = h * 2;
+      if(wc) c.getContext('2d').drawImage(wc.canvas, 0, 0);
+      $('strip').appendChild(c);
+    }
+  }catch(e){ console.warn('filmstrip', e); }
+})();
+
+// ---- playback (loops the selection) ------------------------------------------
+function stopLoop(){ cancelAnimationFrame(loopRaf); loopRaf = 0; $('play').textContent = '▶'; }
+function loop(){ if(v.currentTime >= b - 0.02 || v.currentTime < a - 0.05) v.currentTime = a; paint(); loopRaf = requestAnimationFrame(loop); }
+function togglePlay(){
+  if(!v.paused){ v.pause(); stopLoop(); return; }
+  if(v.currentTime < a || v.currentTime >= b - 0.05) v.currentTime = a;
+  v.play().then(() => { $('play').textContent = '❚❚'; loopRaf = requestAnimationFrame(loop); }).catch(() => {});
+}
+$('play').onclick = togglePlay;
+
+// ---- timeline dragging -----------------------------------------------------
+const tAt = x => { const r = tl.getBoundingClientRect(); return clamp((x - r.left) / r.width, 0, 1) * dur; };
+let drag = null;
+tl.addEventListener('pointerdown', e => {
+  if(busy || !dur) return;
+  drag = e.target.id === 'hIn' ? 'a' : e.target.id === 'hOut' ? 'b' : 'ph';
+  tl.setPointerCapture(e.pointerId); move(e);
+});
+tl.addEventListener('pointermove', e => { if(drag) move(e); });
+tl.addEventListener('pointerup', () => { drag = null; });
+function move(e){
+  const t = tAt(e.clientX);
+  if(drag === 'a'){ a = clamp(t, 0, b - 0.2); seek(a); }
+  else if(drag === 'b'){ b = clamp(t, a + 0.2, dur); seek(b); }
+  else seek(t);
+}
+
+// ---- keys ------------------------------------------------------------------
+addEventListener('keydown', e => {
+  if(busy) return;
+  const t = v.currentTime || 0;
+  if(e.key === ' '){ e.preventDefault(); togglePlay(); }
+  else if(e.key === 'i' || e.key === 'I'){ a = clamp(t, 0, b - 0.2); paint(); }
+  else if(e.key === 'o' || e.key === 'O'){ b = clamp(t, a + 0.2, dur); paint(); }
+  else if(e.key === 'ArrowLeft'){ e.preventDefault(); v.pause(); stopLoop(); seek(t - (e.shiftKey ? 1 : FRAME)); }
+  else if(e.key === 'ArrowRight'){ e.preventDefault(); v.pause(); stopLoop(); seek(t + (e.shiftKey ? 1 : FRAME)); }
+  else if(e.key === 'Home'){ seek(a); } else if(e.key === 'End'){ seek(b); }
+  else if(e.key === 'Enter'){ $('save').click(); }
+  else if(e.key === 'Escape'){ $('keep').click(); }
+});
+$('always').onchange = () => window.snap.trimAlways($('always').checked);
+
+// ---- actions -----------------------------------------------------------------
+$('keep').onclick = () => { if(!busy) window.snap.trimKeep(); };
+$('discard').onclick = () => { if(!busy) window.snap.trimDiscard(); };
+$('save').onclick = async () => {
+  if(busy) return;
+  if(a <= 0.001 && b >= dur - 0.001){ window.snap.trimKeep(); return; }   // nothing cut: keep the original bytes
+  v.pause(); stopLoop();
+  setBusy(true, 'Trimming…', 0);
+  try{
+    const out = new Output({ format: ext === 'webm' ? new WebMOutputFormat() : new Mp4OutputFormat({ fastStart: 'in-memory' }),
+      target: new BufferTarget() });
+    const src = await cleanInput(input);
+    const conv = await Conversion.init({ input: src, output: out, trim: { start: a, end: b } });
+    if(!conv.isValid) throw new Error('This clip can’t be trimmed here (' + (conv.discardedTracks[0] && conv.discardedTracks[0].reason || 'unsupported') + ').');
+    conv.onProgress = p => setBusy(true, 'Trimming… ' + Math.round(p * 100) + '%', p);
+    await conv.execute();
+    // never swap a good clip for an empty one: the result must have real frames
+    const res = new Input({ source: new BufferSource(out.target.buffer), formats: ALL_FORMATS });
+    const resTrack = await res.getPrimaryVideoTrack();
+    if(!resTrack || !(await new EncodedPacketSink(resTrack).getFirstPacket())) throw new Error('the trimmed clip came out empty');
+    // shelf thumbnail from the new first frame
+    let thumb = '';
+    try{
+      const track = resTrack;
+      const k = Math.min(1, 336 / track.displayHeight);
+      const sink = new CanvasSink(track, { width: Math.round(track.displayWidth * k), height: Math.round(track.displayHeight * k) });
+      const wc = await sink.getCanvas(0.05);
+      if(wc){ const c = document.createElement('canvas'); c.width = wc.canvas.width; c.height = wc.canvas.height;
+        c.getContext('2d').drawImage(wc.canvas, 0, 0); thumb = c.toDataURL('image/jpeg', 0.85); }
+    }catch(e){}
+    window.snap.trimSave({ bytes: new Uint8Array(out.target.buffer), secs: b - a, thumb });
+  }catch(err){
+    setBusy(false);
+    alert('Couldn’t trim the clip — ' + (err && err.message || err) + '\n\nThe original is untouched.');
+  }
+};
+window.__trim = { get state(){ return { dur, a, b, busy }; }, set(x, y){ a = x; b = y; paint(); } };   // for the tests
+</script>
+</body>
+</html>

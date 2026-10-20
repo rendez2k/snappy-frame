@@ -12,8 +12,10 @@
   #pill button{-webkit-app-region:no-drag;}
   .dot{width:10px;height:10px;border-radius:50%;background:var(--rec);box-shadow:0 0 0 3px rgba(255,77,77,.25);animation:blink 1.2s infinite}
   @keyframes blink{50%{opacity:.35}}
-  #t{font:600 13px/1 ui-monospace,Consolas,monospace;min-width:92px}
+  #t{font:600 13px/1 ui-monospace,Consolas,monospace;min-width:118px;white-space:nowrap}
   #t small{color:var(--mut);font-weight:500}
+  #lim{-webkit-app-region:no-drag;cursor:pointer;border-radius:5px;padding:1px 3px;margin-left:-3px}
+  #lim:hover{background:#2b3040;color:var(--ink)}
   .bar{position:absolute;left:14px;right:14px;bottom:5px;height:2px;border-radius:2px;background:#2b3040;overflow:hidden}
   .bar i{display:block;height:100%;width:0;background:var(--rec)}
   button{border:1px solid var(--line);background:#232734;color:var(--ink);border-radius:999px;height:28px;padding:0 12px;
@@ -37,14 +39,18 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  let max = 20000;
+  let max = 20000, unlimited = false, last = 0;
   const fmt = ms => { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   window.snap.recbarOnState(st => {
     if(st.max) max = st.max;
+    if(typeof st.unlimited === 'boolean') unlimited = st.unlimited;
     if(st.started) $('pill').classList.remove('starting');
-    if(typeof st.ms === 'number'){
-      $('t').innerHTML = fmt(st.ms) + ' <small>/ ' + fmt(max) + '</small>';
-      $('p').style.width = Math.min(100, st.ms / max * 100) + '%';
+    if(typeof st.ms === 'number') last = st.ms;
+    if(typeof st.ms === 'number' || st.max){
+      // the limit is a button: click it to give this clip more (or less) time
+      $('t').innerHTML = fmt(last) + ' <small id="lim" title="Change the time limit">/ ' + (unlimited ? 'no limit' : fmt(max)) + ' ▾</small>';
+      $('lim').onclick = () => window.snap.recbarLimit();
+      $('p').style.width = unlimited ? '0' : Math.min(100, last / max * 100) + '%';
     }
   });
   $('stop').onclick = () => window.snap.recbarStop();

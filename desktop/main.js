@@ -25,7 +25,8 @@ const DEFAULTS = {
   screenHotkey: 'CommandOrControl+Shift+6',        // the whole screen, no marquee
   allHotkey: '',                                   // every monitor stitched into one image (off by default)
   recordHotkey: 'CommandOrControl+Shift+7',        // record a region as a short video; press again to stop
-  recordSeconds: 20,                               // clips stop on their own after this long
+  recordSeconds: 20,                               // clips stop on their own after this long; 0 = no limit
+  trimAfter: true,                                 // open the trimmer when a clip finishes
   recordFps: 30,
   magnifier: true,                                 // pixel loupe while dragging the marquee
   adjustRegion: false,                             // hold the marquee after the drag so it can be nudged/resized
@@ -226,10 +227,30 @@ function ensureRecorder(){
   recWin.loadFile('recorder.html');
   recWin.on('closed', () => { recWin = null; });
 }
+// 0 means "until I stop it". Clips are held in memory until they are saved,
+// so even that stops at ten minutes.
+const NO_LIMIT_MS = 10 * 60 * 1000;
+function limitMs(secs){ secs = +secs; return secs === 0 ? NO_LIMIT_MS : Math.max(3, Math.min(600, secs || 20)) * 1000; }
+const LIMITS = [[10,'10 seconds'],[20,'20 seconds'],[30,'30 seconds'],[60,'1 minute'],[120,'2 minutes'],[300,'5 minutes'],[0,'No limit (up to 10 min)']];
+// Change the limit while recording, from the clock on the pill. It sticks as
+// the default for the next clip too.
+ipcMain.on('recbar:limit', (e) => {
+  if(!recJob) return;
+  const cur = +settings.recordSeconds === 0 ? 0 : (+settings.recordSeconds || 20);
+  const menu = Menu.buildFromTemplate(LIMITS.map(([secs, label]) => ({ label, type:'radio', checked: secs === cur, click: () => {
+    settings.recordSeconds = secs; saveSettings();
+    if(!recJob) return;
+    recJob.maxMs = limitMs(secs);
+    if(recWin && !recWin.isDestroyed()) recWin.webContents.send('rec:limit', recJob.maxMs);
+    recState({ max: recJob.maxMs, unlimited: secs === 0 });
+  } })));
+  const w = BrowserWindow.fromWebContents(e.sender);
+  menu.popup(w ? { window: w } : {});
+});
 function recState(st){ if(recBar && !recBar.isDestroyed()) recBar.webContents.send('recbar:state', st); }
 async function startRecording({ sourceId, display, rect, srcW, srcH }){
   if(recJob) return;
-  const maxMs = Math.max(3, Math.min(300, +settings.recordSeconds || 20)) * 1000;
+  const maxMs = limitMs(settings.recordSeconds);
   recJob = { maxMs, display, rect, started:false };
   // Where the region sits, in screen coordinates, for the outline and the pill.
   const b = display.bounds;
@@ -247,7 +268,7 @@ async function startRecording({ sourceId, display, rect, srcW, srcH }){
   recFrame.loadURL('data:text/html,' + encodeURIComponent('<html><body style="margin:0;height:100vh;box-sizing:border-box;border:3px dashed #ff4d4d;border-radius:4px;background:transparent"></body></html>'));
   recFrame.once('ready-to-show', () => { try{ recFrame.showInactive(); }catch(e){} });
   // The pill sits under the region, or above it if there's no room below.
-  const wa = display.workArea, PW = 300, PH = 44;
+  const wa = display.workArea, PW = 330, PH = 44;
   let px = Math.max(wa.x + 8, Math.min(rx + rw / 2 - PW / 2, wa.x + wa.width - PW - 8));
   let py = ry + rh + pad + 10;
   if(py + PH > wa.y + wa.height) py = ry - pad - 10 - PH;
@@ -280,7 +301,7 @@ function endRecordingUi(){
   restoreOwnWindows();
   refreshTrayMenu();
 }
-ipcMain.on('recbar:ready', () => recState({ max: recJob ? recJob.maxMs : 20000, ms: 0 }));
+ipcMain.on('recbar:ready', () => recState({ max: recJob ? recJob.maxMs : 20000, unlimited: +settings.recordSeconds === 0, ms: 0 }));
 ipcMain.on('recbar:stop', () => stopRecording());
 ipcMain.on('recbar:cancel', () => cancelRecording());
 ipcMain.on('rec:started', () => { if(recJob) recJob.started = true; recState({ started:true, ms:0 }); });
@@ -330,21 +351,78 @@ async function handleVideo(bytes, info){
       file = path.join(t, 'Clip ' + Date.now() + '.' + info.ext); fs.writeFileSync(file, bytes); }catch(e){ file = null; }
   }
   if(!file) return;
-  // The clipboard can't hold a video, but it can hold the FILE: paste it into
-  // Slack, Teams, Explorer or a chat and it arrives as an attachment.
-  if(settings.copyToClipboard && process.platform === 'win32'){
-    copyFileToClipboard(file);
-  }
   let thumb = nativeImage.createEmpty();
   try{ if(info.thumb) thumb = nativeImage.createFromDataURL(info.thumb); }catch(e){}
   try{ const tp = clipThumbPath(file); fs.mkdirSync(path.dirname(tp), { recursive:true }); if(!thumb.isEmpty()) fs.writeFileSync(tp, thumb.toJPEG(85)); }catch(e){}
+  // The clip is on disk and on the shelf before the trimmer opens, so closing
+  // or crashing out of it can never lose the recording.
   if(settings.shelf !== false) addToShelf(file, thumb, { clip:true, secs });
+  if(settings.trimAfter !== false){ openTrimmer(file, { fresh:true }); return; }
+  finishClip(file, secs);
+}
+// What happens once a clip is final: copy it, say so, show it.
+function finishClip(file, secs, trimmed){
+  // The clipboard can't hold a video, but it can hold the FILE: paste it into
+  // Slack, Teams, Explorer or a chat and it arrives as an attachment.
+  if(settings.copyToClipboard && process.platform === 'win32') copyFileToClipboard(file);
   if(settings.notify && Notification.isSupported()){
-    const nt = new Notification({ title:'Clip saved — ' + secs + 's', body: (settings.copyToClipboard ? 'Copied as a file — paste it into a chat. ' : '') + path.basename(file) });
+    const nt = new Notification({ title:'Clip saved — ' + Math.max(1, Math.round(secs)) + 's' + (trimmed ? ', trimmed' : ''),
+      body: (settings.copyToClipboard ? 'Copied as a file — paste it into a chat. ' : '') + path.basename(file) });
     nt.on('click', () => shell.showItemInFolder(file)); nt.show();
   }
   if(settings.revealAfter) shell.showItemInFolder(file);
 }
+
+// ---- clip trimmer -----------------------------------------------------------
+// A small editor to cut the start and end off a clip: drag two handles on a
+// filmstrip, preview the selection on a loop, save. The cut is done in the
+// window with WebCodecs (via mediabunny), faster than real time, and replaces
+// the file in place; the untrimmed original goes to the Recycle Bin.
+let trimWin = null, trimJob = null;
+function openTrimmer(file, opts){
+  if(trimWin && !trimWin.isDestroyed()){ trimWin.focus(); return; }
+  trimJob = { file, fresh: !!(opts && opts.fresh), done:false };
+  const wa = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  const W = Math.min(900, wa.width - 80), H = Math.min(640, wa.height - 80);
+  trimWin = new BrowserWindow({ width: W, height: H, x: Math.round(wa.x + (wa.width - W) / 2), y: Math.round(wa.y + (wa.height - H) / 2),
+    title:'Trim clip — Snappy Snap', autoHideMenuBar:true, backgroundColor:'#12141b', show:false, minWidth:520, minHeight:380,
+    webPreferences:{ preload: path.join(__dirname, 'preload.js'), contextIsolation:true } });
+  trimWin.loadFile('trim.html');
+  trimWin.once('ready-to-show', () => { trimWin.show(); trimWin.focus(); });
+  // Closing the window is "keep it as it is".
+  trimWin.on('closed', () => { const j = trimJob; trimWin = null; trimJob = null; if(j && !j.done && j.fresh) finishClip(j.file, clipSecs(j.file)); });
+}
+function clipSecs(file){ const it = shelf.find(x => x.file === file); return (it && it.secs) || 0; }
+function endTrim(){ if(trimJob) trimJob.done = true; if(trimWin && !trimWin.isDestroyed()) trimWin.close(); }
+ipcMain.handle('trim:load', () => {
+  if(!trimJob) return null;
+  return { bytes: new Uint8Array(fs.readFileSync(trimJob.file)), ext: path.extname(trimJob.file).slice(1).toLowerCase(),
+    name: path.basename(trimJob.file), always: settings.trimAfter !== false };
+});
+ipcMain.on('trim:always', (e, on) => { settings.trimAfter = !!on; saveSettings(); });
+ipcMain.on('trim:keep', () => { const j = trimJob; endTrim(); if(j && j.fresh) finishClip(j.file, clipSecs(j.file)); });
+ipcMain.on('trim:discard', async () => {
+  const j = trimJob; endTrim(); if(!j) return;
+  try{ await shell.trashItem(j.file); }catch(e){ try{ fs.unlinkSync(j.file); }catch(e2){} }
+  try{ fs.unlinkSync(clipThumbPath(j.file)); }catch(e){}
+  const k = shelf.findIndex(x => x.file === j.file); if(k >= 0){ shelf.splice(k, 1); sendShelf(); saveHistory(); }
+});
+ipcMain.on('trim:save', async (e, res) => {
+  const j = trimJob; if(!j || !res || !res.bytes) return;
+  const bytes = Buffer.from(res.bytes);
+  // Write beside it first, so a failed write can't leave a broken clip behind.
+  const tmp = j.file + '.trimming';
+  try{ fs.writeFileSync(tmp, bytes); }catch(err){ console.error('trim write failed', err); return; }
+  try{ await shell.trashItem(j.file); }catch(err){ try{ fs.unlinkSync(j.file); }catch(e2){} }
+  try{ fs.renameSync(tmp, j.file); }catch(err){ console.error('trim rename failed', err); try{ fs.copyFileSync(tmp, j.file); fs.unlinkSync(tmp); }catch(e2){} }
+  const it = shelf.find(x => x.file === j.file);
+  if(it){ it.secs = res.secs;
+    if(res.thumb){ try{ const im = nativeImage.createFromDataURL(res.thumb); fs.writeFileSync(clipThumbPath(j.file), im.toJPEG(85));
+      it.thumb = im.resize({ height: 168, quality:'good' }).toDataURL(); }catch(e2){} }
+    sendShelf(); }
+  endTrim();
+  finishClip(j.file, res.secs, true);
+});
 // Record the whole screen under the cursor: no marquee.
 async function recordWholeScreen(){
   if(recJob) return;
@@ -1458,6 +1536,7 @@ ipcMain.on('shelf:menu', (e, i) => {
   if(it.clip || isClip(it.file)){                    // a video: the picture actions don't apply
     const menu = Menu.buildFromTemplate([
       { label: 'Play', click: () => shell.openPath(it.file) },
+      { label: 'Trim…', click: () => openTrimmer(it.file) },
       { label: 'Copy file  (paste into a chat)', click: () => { copyFileToClipboard(it.file); } },
       { type: 'separator' },
       { label: 'Open with…', click: () => openWith(it.file) },

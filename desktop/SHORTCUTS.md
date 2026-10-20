@@ -1,6 +1,6 @@
 # Snappy Snap — every shortcut
 
-Version 0.30.0. Everything in the first table is editable in **Settings…**
+Version 0.31.0. Everything in the first table is editable in **Settings…**
 (tray icon → Settings). The rest are fixed.
 
 On a Mac build, `Ctrl` means `Cmd`.
@@ -93,12 +93,33 @@ red dashed outline marks the area.
 | `Ctrl+Shift+7` again | Stop and save |
 | **Stop** | Stop and save |
 | **✕** or `Esc` on the bar | Cancel — nothing is saved |
+| **/ 0:20 ▾** on the bar | Change the time limit for this clip — 10 s up to 5 min, or no limit |
 | *drag the bar* | Move it out of the way |
 
 Clips stop on their own at the limit in Settings (20 seconds unless you change
-it). They save as MP4 next to your snaps, land on the shelf with a ▶ badge,
-and the file is copied, so `Ctrl+V` in Slack, Teams or a chat attaches it.
-On the shelf: right-click to play or copy, drag it straight into a chat.
+it; "No limit" still stops at 10 minutes). Picking a limit from the bar also
+makes it the new default. They save as MP4 next to your snaps, land on the
+shelf with a ▶ badge, and the file is copied, so `Ctrl+V` in Slack, Teams or a
+chat attaches it. On the shelf: right-click to play, copy or **Trim…**, or drag
+it straight into a chat.
+
+## Trimming a clip
+
+After each clip the trimmer opens so you can cut the start and end. Drag the
+two handles on the timeline (or click anywhere on it to move the playhead).
+Turn it off with **Open after every recording** in the trimmer or **Open the
+trimmer after each clip** in Settings. You can always trim later from the
+shelf's right-click menu.
+
+| Shortcut | What it does |
+|---|---|
+| `Space` | Play / pause — loops the selection |
+| `I` / `O` | Start / end at the playhead |
+| `←` / `→` | One frame back / forward (`Shift`: one second) |
+| `Home` / `End` | Jump to the start / end handle |
+| `Enter` | **Save trimmed** — replaces the clip (the original goes to the Recycle Bin) |
+| `Esc` | **Keep full** — leave the clip as it was |
+| **Delete clip** | Throw it away (Recycle Bin) |
 
 ---
 
