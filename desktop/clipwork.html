@@ -1,0 +1,75 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Snappy Snap — clip worker</title></head>
+<body>
+<script type="module">
+// Hidden window that turns a clip into a GIF. Two passes over the frames: the
+// first samples a few to pick one palette for the whole GIF (no colour flicker
+// between frames), the second encodes. Each frame after the first stores only
+// the pixels that changed (the rest are transparent over the previous frame),
+// and a frame identical to the last just lengthens it.
+import { Input, BlobSource, ALL_FORMATS, CanvasSink } from './node_modules/mediabunny/dist/bundles/mediabunny.min.mjs';
+import { GIFEncoder, quantize, applyPalette } from './node_modules/gifenc/dist/gifenc.esm.js';
+
+const CLEAR = 255;   // palette slot kept free for "unchanged" pixels
+
+async function gif(bytes){
+  const input = new Input({ source: new BlobSource(new Blob([bytes])), formats: ALL_FORMATS });
+  const track = await input.getPrimaryVideoTrack();
+  if(!track) throw new Error('there is no video in that file');
+  const dur = await input.computeDuration();
+  // Longer clips trade smoothness and size for a GIF that still uploads.
+  const fps = dur <= 20 ? 10 : dur <= 60 ? 6 : 4;
+  const k = Math.min(1, (dur <= 20 ? 800 : 640) / track.displayWidth);
+  const w = Math.max(2, Math.round(track.displayWidth * k)), h = Math.max(2, Math.round(track.displayHeight * k));
+  const n = Math.max(1, Math.min(600, Math.floor(dur * fps)));
+  const ts = Array.from({ length: n }, (_, i) => i / fps);
+  const sink = new CanvasSink(track, { width: w, height: h, fit: 'fill' });
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+
+  // pass 1: the palette, from up to eight frames spread across the clip
+  const every = Math.max(1, Math.floor(n / 8)), samples = [];
+  let i = 0;
+  for await (const wc of sink.canvasesAtTimestamps(ts)){
+    if(wc) g.drawImage(wc.canvas, 0, 0);
+    if(i++ % every === 0 && samples.length < 8) samples.push(g.getImageData(0, 0, w, h).data);
+  }
+  const all = new Uint8Array(samples.reduce((s, x) => s + x.length, 0)); let o = 0;
+  for(const x of samples){ all.set(x, o); o += x.length; }
+  const palette = quantize(all, 255);
+  const table = palette.slice(); while(table.length < CLEAR) table.push([0, 0, 0]); table.push([255, 0, 255]);
+
+  // pass 2: encode
+  const enc = GIFEncoder(), delay = Math.round(1000 / fps);
+  let prev = null, pending = null, thumb = '';
+  const flush = () => { if(pending){ enc.writeFrame(pending.index, w, h, pending.opts); pending = null; } };
+  for await (const wc of sink.canvasesAtTimestamps(ts)){
+    if(wc) g.drawImage(wc.canvas, 0, 0);      // a missing frame repeats the last one
+    const idx = applyPalette(g.getImageData(0, 0, w, h).data, palette);
+    if(!prev){
+      prev = idx.slice();
+      thumb = c.toDataURL('image/jpeg', 0.85);
+      pending = { index: idx, opts: { palette: table, delay, repeat: 0 } };
+      continue;
+    }
+    let changed = 0;
+    for(let p = 0; p < idx.length; p++){ if(idx[p] === prev[p]) idx[p] = CLEAR; else { prev[p] = idx[p]; changed++; } }
+    if(!changed){ pending.opts.delay += delay; continue; }
+    flush();
+    pending = { index: idx, opts: { delay, transparent: true, transparentIndex: CLEAR, dispose: 1 } };
+  }
+  flush(); enc.finish();
+  return { bytes: enc.bytes(), thumb, w, h, frames: n };
+}
+
+try{
+  const job = await window.snap.workLoad();
+  if(!job) throw new Error('nothing to do');
+  window.snap.workDone(await gif(job.bytes));
+}catch(err){
+  window.snap.workDone({ error: String(err && err.message || err) });
+}
+</script>
+</body>
+</html>

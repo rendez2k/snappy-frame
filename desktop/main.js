@@ -8,6 +8,7 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const { execFile } = require('child_process');
+const { pathToFileURL } = require('url');
 
 const SETTINGS_PATH = () => path.join(app.getPath('userData'), 'settings.json');
 const DEFAULTS = {
@@ -330,10 +331,88 @@ function copyFileToClipboard(file){
     "Set-Clipboard -LiteralPath '" + String(file).replace(/'/g, "''") + "'"], { windowsHide:true, timeout:8000 }, () => {}); }catch(e){}
 }
 function isClip(file){ return /\.(mp4|webm)$/i.test(file || ''); }
+function isGif(file){ return /\.gif$/i.test(file || ''); }
+
+// ---- clip repair ---------------------------------------------------------------
+// Chromium's MediaRecorder writes a FRAGMENTED MP4 whose H.264 frames are
+// Annex-B framed (start codes) although its avcC box declares length-prefixed
+// ones. Chrome and Windows' own player cope; strict readers don't — ffmpeg says
+// "Invalid NAL unit size" and WhatsApp says "unsupported file type". So each
+// clip is rewritten as a plain MP4 (one moov up front, length-prefixed frames).
+// It is a remux: the encoded frames are copied, nothing is re-encoded.
+let mbLoad = null;
+const mediabunny = () => mbLoad || (mbLoad = import('mediabunny'));
+function isAvcc(d){ let o = 0; while(o + 4 <= d.length){ const n = ((d[o] << 24) | (d[o+1] << 16) | (d[o+2] << 8) | d[o+3]) >>> 0; if(n < 1) return false; o += 4 + n; } return o === d.length; }
+function toAvcc(d){
+  if(isAvcc(d)) return d;
+  const nals = []; let s = -1;
+  for(let i = 0; i + 2 < d.length; i++){
+    if(d[i] === 0 && d[i+1] === 0 && d[i+2] === 1){
+      if(s >= 0){ let e = i; while(e > s && d[e-1] === 0) e--; nals.push(d.subarray(s, e)); }
+      s = i + 3; i += 2;
+    }
+  }
+  if(s < 0) return d;
+  nals.push(d.subarray(s));
+  const out = new Uint8Array(nals.reduce((n, x) => n + 4 + x.length, 0)); let o = 0;
+  for(const x of nals){ new DataView(out.buffer).setUint32(o, x.length); out.set(x, o + 4); o += 4 + x.length; }
+  return out;
+}
+// The top-level box names, read from their headers alone (no need to load a
+// whole clip to learn it's fragmented).
+function mp4Boxes(file){
+  const names = []; let fd = null;
+  try{
+    fd = fs.openSync(file, 'r'); const size = fs.fstatSync(fd).size, h = Buffer.alloc(16); let o = 0;
+    while(o + 8 <= size && names.length < 64){
+      fs.readSync(fd, h, 0, 16, o);
+      let n = h.readUInt32BE(0); if(n === 1) n = Number(h.readBigUInt64BE(8)); else if(n === 0) n = size - o;
+      if(n < 8) break;
+      names.push(h.toString('latin1', 4, 8)); o += n;
+    }
+  }catch(e){} finally{ if(fd !== null) try{ fs.closeSync(fd); }catch(e){} }
+  return names;
+}
+const needsRepair = (file) => /\.mp4$/i.test(file || '') && mp4Boxes(file).includes('moof');
+// Bytes in, plain MP4 bytes out — or null when there is nothing to fix.
+async function remuxClip(buf){
+  const M = await mediabunny();
+  const input = new M.Input({ source: new M.BufferSource(buf), formats: M.ALL_FORMATS });
+  if((await input.getFormat()).name !== 'MP4') return null;
+  const tracks = await input.getTracks();
+  if(tracks.length !== 1 || !tracks[0].isVideoTrack()) return null;   // recordings are video-only; anything else isn't ours
+  const track = tracks[0];
+  const out = new M.Output({ format: new M.Mp4OutputFormat({ fastStart: 'in-memory' }), target: new M.BufferTarget() });
+  const src = new M.EncodedVideoPacketSource(track.codec);
+  out.addVideoTrack(src, { rotation: track.rotation });
+  await out.start();
+  const meta = { decoderConfig: await track.getDecoderConfig() };
+  let n = 0;
+  for await (const p of new M.EncodedPacketSink(track).packets()){ await src.add(track.codec === 'avc' ? p.clone({ data: toAvcc(p.data) }) : p, meta); n++; }
+  if(!n) return null;
+  await out.finalize();
+  return Buffer.from(out.target.buffer);
+}
+// Fix a clip already on disk, in place, keeping its date so folders still sort.
+async function repairClipFile(file){
+  if(!needsRepair(file)) return false;
+  const tmp = file + '.fixing';
+  try{
+    const st = fs.statSync(file);
+    const fixed = await remuxClip(fs.readFileSync(file)); if(!fixed) return false;
+    fs.writeFileSync(tmp, fixed); fs.renameSync(tmp, file);
+    try{ fs.utimesSync(file, st.atime, st.mtime); }catch(e){}
+    return true;
+  }catch(e){ console.error('clip repair failed', file, e); try{ fs.unlinkSync(tmp); }catch(e2){} return false; }
+}
+// Clips recorded before the fix, still on the shelf: mend them quietly, one at a time.
+async function repairShelfClips(){ for(const it of shelf.slice()){ if(it.clip) await repairClipFile(it.file); } }
+
 async function handleVideo(bytes, info){
   const cli = cliOverride; cliOverride = null;
   const wantSave = cli && cli.save !== null && cli.save !== undefined ? cli.save : settings.saveToFolder;
   const n = nameParts(), secs = Math.max(1, Math.round((info.ms || 0) / 1000));
+  if(info.ext === 'mp4'){ try{ const fixed = await remuxClip(bytes); if(fixed) bytes = fixed; }catch(e){ console.error('clip remux failed — saving it as recorded', e); } }
   let file = null;
   if(wantSave){
     ensureFolder();
@@ -381,7 +460,7 @@ function finishClip(file, secs, trimmed){
 let trimWin = null, trimJob = null;
 function openTrimmer(file, opts){
   if(trimWin && !trimWin.isDestroyed()){ trimWin.focus(); return; }
-  trimJob = { file, fresh: !!(opts && opts.fresh), done:false };
+  trimJob = { file, fresh: !!(opts && opts.fresh), frame: !!(opts && opts.frame), done:false };
   const wa = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const W = Math.min(900, wa.width - 80), H = Math.min(640, wa.height - 80);
   trimWin = new BrowserWindow({ width: W, height: H, x: Math.round(wa.x + (wa.width - W) / 2), y: Math.round(wa.y + (wa.height - H) / 2),
@@ -397,7 +476,12 @@ function endTrim(){ if(trimJob) trimJob.done = true; if(trimWin && !trimWin.isDe
 ipcMain.handle('trim:load', () => {
   if(!trimJob) return null;
   return { bytes: new Uint8Array(fs.readFileSync(trimJob.file)), ext: path.extname(trimJob.file).slice(1).toLowerCase(),
-    name: path.basename(trimJob.file), always: settings.trimAfter !== false };
+    name: path.basename(trimJob.file), always: settings.trimAfter !== false, frame: trimJob.frame };
+});
+// "Snap frame": the frame under the playhead becomes an ordinary snap — saved,
+// on the shelf, and copied — so every picture action applies to it.
+ipcMain.on('trim:frame', (e, url) => {
+  try{ const im = nativeImage.createFromDataURL(url); if(!im.isEmpty()) handleResult(im, { forceCopy: true }).catch(err => console.error('frame snap failed', err)); }catch(err){}
 });
 ipcMain.on('trim:always', (e, on) => { settings.trimAfter = !!on; saveSettings(); });
 ipcMain.on('trim:keep', () => { const j = trimJob; endTrim(); if(j && j.fresh) finishClip(j.file, clipSecs(j.file)); });
@@ -423,6 +507,52 @@ ipcMain.on('trim:save', async (e, res) => {
   endTrim();
   finishClip(j.file, res.secs, true);
 });
+// ---- clip → GIF ---------------------------------------------------------------
+// A GIF plays inline where a video often won't (Slack and Teams threads, GitHub,
+// Jira, email). Made in a hidden window: frames decoded with WebCodecs
+// (mediabunny), encoded with gifenc. Only the pixels that changed since the last
+// frame are stored, and still stretches become one long frame, so a screen
+// recording — mostly static — makes a small GIF.
+let gifJob = null;
+function makeGif(file){
+  if(gifJob){ try{ new Notification({ title:'Snappy Snap', body:'Still making the last GIF — one moment.' }).show(); }catch(e){} return; }
+  const win = new BrowserWindow({ show:false, width:320, height:200,
+    webPreferences:{ preload: path.join(__dirname, 'preload.js'), contextIsolation:true, backgroundThrottling:false } });
+  const job = gifJob = { file, win, timer: null };
+  const fail = (msg) => {
+    if(gifJob !== job) return;
+    gifJob = null; clearTimeout(job.timer); try{ if(!win.isDestroyed()) win.destroy(); }catch(e){}
+    try{ new Notification({ title:'Snappy Snap — GIF', body:'Couldn’t make the GIF — ' + String(msg).slice(0, 160) }).show(); }catch(e){}
+  };
+  job.fail = fail;
+  job.timer = setTimeout(() => fail('it took too long'), 5 * 60 * 1000);
+  win.webContents.on('render-process-gone', () => fail('the GIF maker stopped'));
+  win.loadFile('clipwork.html');
+  try{ new Notification({ title:'Snappy Snap', body:'Making a GIF…' }).show(); }catch(e){}
+}
+ipcMain.handle('work:load', (e) => {
+  const j = gifJob; if(!j || e.sender !== j.win.webContents) return null;
+  try{ return { op:'gif', bytes: new Uint8Array(fs.readFileSync(j.file)) }; }catch(err){ j.fail('couldn’t read the clip'); return null; }
+});
+ipcMain.on('work:done', (e, res) => {
+  const j = gifJob; if(!j || e.sender !== j.win.webContents) return;
+  if(!res || res.error || !res.bytes){ j.fail(res && res.error || 'no frames'); return; }
+  gifJob = null; clearTimeout(j.timer); try{ j.win.destroy(); }catch(e2){}
+  // Beside the clip, under the same name — unless that is taken.
+  const stem = j.file.replace(/\.(mp4|webm)$/i, ''); let out = stem + '.gif', i = 2;
+  while(fs.existsSync(out)){ out = `${stem} (${i}).gif`; i++; }
+  const bytes = Buffer.from(res.bytes);
+  try{ fs.writeFileSync(out, bytes); }catch(err){ try{ new Notification({ title:'Snappy Snap — GIF', body:'Couldn’t save the GIF — ' + err.message }).show(); }catch(e2){} return; }
+  let thumb = nativeImage.createEmpty();
+  try{ thumb = nativeImage.createFromDataURL(res.thumb); fs.mkdirSync(path.dirname(clipThumbPath(out)), { recursive:true }); fs.writeFileSync(clipThumbPath(out), thumb.toJPEG(85)); }catch(err){}
+  if(settings.shelf !== false) addToShelf(out, thumb, { gif:true });
+  copyFileToClipboard(out);
+  const mb = bytes.length / 1048576;
+  try{ const nt = new Notification({ title:'GIF copied — ' + (mb < 1 ? Math.max(1, Math.round(mb * 1024)) + ' KB' : mb.toFixed(1) + ' MB'),
+    body:'Paste it into Slack, Teams or GitHub. ' + path.basename(out) });
+    nt.on('click', () => shell.showItemInFolder(out)); nt.show(); }catch(e2){}
+});
+
 // Record the whole screen under the cursor: no marquee.
 async function recordWholeScreen(){
   if(recJob) return;
@@ -714,8 +844,9 @@ ipcMain.on('batch:action', async (e, msg) => {
 // error message, a design, a number you're copying. The whole image is the drag
 // handle (nothing inside a pin needs its own drag), and each pin is independent
 // so you can have several up at once.
-function openPin(image){
-  const size = image.getSize();
+// `media` pins a clip or GIF instead of a still: { file, kind:'video'|'gif', w, h }.
+function openPin(image, media){
+  const size = media ? { width: media.w, height: media.h } : image.getSize();
   if(!size.width || !size.height) return;
   const cur = screen.getCursorScreenPoint();
   const wa = (screen.getDisplayNearestPoint(cur) || screen.getPrimaryDisplay()).workArea;
@@ -737,21 +868,36 @@ function openPin(image){
   win.loadFile('pin.html');
   win.once('ready-to-show', () => win.show());
   win.on('closed', () => { for(const [k, v] of pins) if(v.win === win) pins.delete(k); refreshTrayMenu(); });
-  pins.set(win.webContents.id, { win, image, pct, w: size.width, h: size.height });
+  pins.set(win.webContents.id, { win, image, media, pct, w: size.width, h: size.height });
   refreshTrayMenu();
+}
+// A clip pinned on top loops silently, like a sticky note that moves. Its size
+// comes from the file itself; the shelf thumbnail is only a fallback.
+async function openMediaPin(file){
+  let w = 0, h = 0;
+  try{
+    if(isGif(file)){ const hd = Buffer.alloc(10), fd = fs.openSync(file, 'r'); fs.readSync(fd, hd, 0, 10, 0); fs.closeSync(fd); w = hd.readUInt16LE(6); h = hd.readUInt16LE(8); }
+    else { const M = await mediabunny(); const t = await new M.Input({ source: new M.FilePathSource(file), formats: M.ALL_FORMATS }).getPrimaryVideoTrack();
+      if(t){ w = t.displayWidth; h = t.displayHeight; } }
+  }catch(e){}
+  if(!w || !h){ try{ const sz = nativeImage.createFromPath(clipThumbPath(file)).getSize(); w = sz.width; h = sz.height; }catch(e){} }
+  if(!w || !h){ shell.openPath(file); return; }
+  openPin(null, { file, kind: isGif(file) ? 'gif' : 'video', w, h });
 }
 function pinOf(e){ return pins.get(e.sender.id); }
 // Pins accumulate — CleanShot learned to add this too.
 function closeAllPins(){ for(const p of [...pins.values()]) { try{ if(!p.win.isDestroyed()) p.win.close(); }catch(e){} } }
 ipcMain.on('pin:ready', (e) => {
   const p = pinOf(e); if(!p) return;
-  e.sender.send('pin:data', { dataUrl: p.image.toDataURL(), w: p.w, h: p.h, pct: p.pct });
+  e.sender.send('pin:data', p.media ? { src: pathToFileURL(p.media.file).href, kind: p.media.kind, w: p.w, h: p.h, pct: p.pct }
+                                    : { dataUrl: p.image.toDataURL(), w: p.w, h: p.h, pct: p.pct });
 });
 ipcMain.on('pin:close', (e) => { const p = pinOf(e); if(p && !p.win.isDestroyed()) p.win.close(); });
-ipcMain.on('pin:copy',  (e) => { const p = pinOf(e); if(p) try{ clipboard.writeImage(p.image); }catch(e2){} });
-ipcMain.on('pin:share', (e) => { const p = pinOf(e); if(p) shareAndCopy(p.image); });
+ipcMain.on('pin:copy',  (e) => { const p = pinOf(e); if(!p) return; if(p.media){ copyFileToClipboard(p.media.file); return; } try{ clipboard.writeImage(p.image); }catch(e2){} });
+ipcMain.on('pin:share', (e) => { const p = pinOf(e); if(p && !p.media) shareAndCopy(p.image); });
 ipcMain.on('pin:save', async (e) => {
   const p = pinOf(e); if(!p) return;
+  if(p.media){ shell.showItemInFolder(p.media.file); return; }   // already a file
   try{ await handleResult(p.image, { forceSave: true }); }catch(e2){ console.error('pin save failed', e2); }
 });
 ipcMain.on('pin:scale', (e, delta) => {
@@ -1167,10 +1313,10 @@ async function gphotosAlbumId(token){
 }
 // Two steps, as the API requires: raw bytes for an upload token, then a
 // batchCreate that turns the token into a real item.
-async function gphotosUpload(bytes, fileName, token, albumId, description){
+async function gphotosUpload(bytes, fileName, token, albumId, description, mime){
   const up = await fetch(GPHOTOS_API + '/uploads', { method:'POST',
     headers:{ Authorization:'Bearer ' + token, 'Content-Type':'application/octet-stream',
-      'X-Goog-Upload-Content-Type':'image/png', 'X-Goog-Upload-Protocol':'raw' },
+      'X-Goog-Upload-Content-Type': mime || 'image/png', 'X-Goog-Upload-Protocol':'raw' },
     body: bytes });
   const uploadToken = (await up.text()).trim();
   if(!up.ok || !uploadToken) throw Object.assign(new Error('upload rejected (' + up.status + ')'), { status: up.status });
@@ -1189,18 +1335,29 @@ async function gphotosUpload(bytes, fileName, token, albumId, description){
   return r0 && r0.mediaItem ? r0.mediaItem : null;
 }
 async function sendToPhotos(image, ctx){
+  if(!gphotosConnected()) return sendBytesToPhotos(null);
+  const name = ((ctx && ctx.name) || ('Snap ' + new Date().toISOString().replace(/[:.]/g, '-'))).replace(/\.png$/i, '') + '.png';
+  return sendBytesToPhotos(image.toPNG(), name, 'image/png', ctx && ctx.note);
+}
+// A clip or GIF goes up as the file itself (Google Photos plays both).
+async function sendFileToPhotos(file){
+  if(!gphotosConnected()) return sendBytesToPhotos(null);
+  let bytes; try{ bytes = fs.readFileSync(file); }catch(e){ return sendBytesToPhotos(null, '', '', '', 'couldn’t read ' + path.basename(file)); }
+  if(isClip(file)) try{ new Notification({ title:'Snappy Snap — Google Photos', body:'Uploading the clip…' }).show(); }catch(e){}
+  return sendBytesToPhotos(bytes, path.basename(file), isGif(file) ? 'image/gif' : 'video/mp4');
+}
+async function sendBytesToPhotos(bytes, name, mime, note, readError){
   if(!gphotosConnected()){
     try{ new Notification({ title:'Snappy Snap — Google Photos', body:'Connect Google Photos in Settings first.' }).show(); }catch(e){}
     return false;
   }
   try{
-    const bytes = image.toPNG();
-    if(bytes.length > 190 * 1024 * 1024) throw new Error('that image is too big for Google Photos');
-    const name = ((ctx && ctx.name) || ('Snap ' + new Date().toISOString().replace(/[:.]/g, '-'))).replace(/\.png$/i, '') + '.png';
+    if(readError) throw new Error(readError);
+    if(bytes.length > 190 * 1024 * 1024) throw new Error('that file is too big for Google Photos');
     let token = await gphotosToken();
     let album = await gphotosAlbumId(token);
     try{
-      await gphotosUpload(bytes, name, token, album, ctx && ctx.note);
+      await gphotosUpload(bytes, name, token, album, note, mime);
     }catch(e){
       // An access token that expired mid-flight, or an album we remember that
       // has since been deleted: both are worth exactly one retry with fresh
@@ -1210,7 +1367,7 @@ async function sendToPhotos(image, ctx){
       else if(settings.gphotosAlbumId && (e && e.status === 400) && /album/i.test(msg)){ settings.gphotosAlbumId = ''; saveSettings(); }
       else throw e;
       album = await gphotosAlbumId(token);
-      await gphotosUpload(bytes, name, token, album, ctx && ctx.note);
+      await gphotosUpload(bytes, name, token, album, note, mime);
     }
     try{ new Notification({ title:'Snappy Snap — Google Photos', body: (settings.gphotosAlbum || '').trim() ? 'Uploaded to ' + settings.gphotosAlbum + '.' : 'Uploaded.' }).show(); }catch(e){}
     return true;
@@ -1257,13 +1414,13 @@ function loadHistory(){
     if(!r || !r.file) continue;
     try{ if(!fs.existsSync(r.file)) continue; }catch(e){ continue; }
     let thumb = '';
-    const clip = isClip(r.file);
+    const clip = isClip(r.file), gif = isGif(r.file);
     try{
-      const im = nativeImage.createFromPath(clip ? clipThumbPath(r.file) : r.file);
-      if(im.isEmpty() && !clip) continue;
+      const im = nativeImage.createFromPath(clip || gif ? clipThumbPath(r.file) : r.file);
+      if(im.isEmpty() && !clip && !gif) continue;
       thumb = im.isEmpty() ? '' : im.resize({ height: 168, quality: 'good' }).toDataURL();
     }catch(e){ continue; }
-    shelf.push({ file: r.file, thumb, name: r.name || path.basename(r.file), clip });
+    shelf.push({ file: r.file, thumb, name: r.name || path.basename(r.file), clip, gif });
     if(shelf.length >= 40) break;
   }
 }
@@ -1272,7 +1429,7 @@ function addToShelf(file, image, extra){
   // Stored big enough for the largest shelf size — resizing UP a 96px thumb
   // just gave a blurry one, which defeats the point of making them larger.
   try{ thumb = image.resize({ height: 168, quality: 'good' }).toDataURL(); }catch(e){}
-  shelf.unshift({ file, thumb, name: path.basename(file), clip: !!(extra && extra.clip), secs: extra && extra.secs });
+  shelf.unshift({ file, thumb, name: path.basename(file), clip: !!(extra && extra.clip), gif: !!(extra && extra.gif), secs: extra && extra.secs });
   if(shelf.length > 40) shelf.length = 40;
   if(settings.shelfAutoShow !== false) openShelf(true);
   sendShelf();
@@ -1280,7 +1437,7 @@ function addToShelf(file, image, extra){
 }
 function sendShelf(){
   if(shelfWin && !shelfWin.isDestroyed()){
-    shelfWin.webContents.send('shelf:update', shelf.map((s2, i) => ({ i, thumb: s2.thumb, name: s2.name, clip: !!s2.clip })));
+    shelfWin.webContents.send('shelf:update', shelf.map((s2, i) => ({ i, thumb: s2.thumb, name: s2.name, clip: !!s2.clip, gif: !!s2.gif })));
   }
 }
 const SHELF_W = { sm: 140, md: 200, lg: 272 };
@@ -1497,7 +1654,7 @@ ipcMain.on('shelf:clear', () => { shelf.length = 0; sendShelf(); saveHistory(); 
 ipcMain.on('shelf:remove', (e, i) => { if(shelf[i]) shelf.splice(i, 1); sendShelf(); saveHistory(); });
 ipcMain.on('shelf:copy', (e, i) => {
   const it = shelf[i]; if(!it) return;
-  if(it.clip){ copyFileToClipboard(it.file); return; }
+  if(it.clip || it.gif){ copyFileToClipboard(it.file); return; }   // a GIF as pixels would lose its animation
   try{ clipboard.writeImage(nativeImage.createFromPath(it.file)); }catch(e2){}
 });
 ipcMain.on('shelf:reveal', (e, i) => { const it = shelf[i]; if(it) shell.showItemInFolder(it.file); });
@@ -1533,20 +1690,32 @@ function textMenuItems(load){
 }
 ipcMain.on('shelf:menu', (e, i) => {
   const it = shelf[i]; if(!it) return;
-  if(it.clip || isClip(it.file)){                    // a video: the picture actions don't apply
-    const menu = Menu.buildFromTemplate([
-      { label: 'Play', click: () => shell.openPath(it.file) },
-      { label: 'Trim…', click: () => openTrimmer(it.file) },
-      { label: 'Copy file  (paste into a chat)', click: () => { copyFileToClipboard(it.file); } },
-      { type: 'separator' },
-      { label: 'Open with…', click: () => openWith(it.file) },
-      { label: 'Show in folder', click: () => shell.showItemInFolder(it.file) },
-      { label: 'Remove from shelf', click: () => { const k = shelf.indexOf(it); if(k >= 0) shelf.splice(k, 1); sendShelf(); saveHistory(); } },
-    ]);
-    const w = BrowserWindow.fromWebContents(e.sender);
-    menu.popup(w ? { window: w } : {});
-    return;
-  }
+  const tail = [
+    { type: 'separator' },
+    { label: 'Open with…', click: () => openWith(it.file) },
+    { label: 'Show in folder', click: () => shell.showItemInFolder(it.file) },
+    { label: 'Remove from shelf', click: () => { const k = shelf.indexOf(it); if(k >= 0) shelf.splice(k, 1); sendShelf(); saveHistory(); } },
+  ];
+  const popup = (items) => { const w = BrowserWindow.fromWebContents(e.sender); Menu.buildFromTemplate(items).popup(w ? { window: w } : {}); };
+  // A GIF stays a file throughout: as pixels it would lose its animation.
+  if(it.gif || isGif(it.file)) return popup([
+    { label: 'Copy file  (paste into a chat)', click: () => copyFileToClipboard(it.file) },
+    { label: 'Pin on top', click: () => openMediaPin(it.file) },
+    { label: 'Upload to Google Photos', click: () => sendFileToPhotos(it.file) },
+    ...tail,
+  ]);
+  // A clip: its own set, plus the way back to the picture ones — snap a frame.
+  if(it.clip || isClip(it.file)) return popup([
+    { label: 'Play', click: () => shell.openPath(it.file) },
+    { label: 'Pin on top  (loops)', click: () => openMediaPin(it.file) },
+    { label: 'Trim…', click: () => openTrimmer(it.file) },
+    { label: 'Snap a frame…', click: () => openTrimmer(it.file, { frame: true }) },
+    { type: 'separator' },
+    { label: 'Copy file  (paste into a chat)', click: () => copyFileToClipboard(it.file) },
+    { label: 'Copy as GIF  (plays in Slack, Teams, GitHub)', click: () => makeGif(it.file) },
+    ...(/\.mp4$/i.test(it.file) ? [{ label: 'Upload to Google Photos', click: () => sendFileToPhotos(it.file) }] : []),
+    ...tail,
+  ]);
   const load = () => { try{ const im = nativeImage.createFromPath(it.file); return im.isEmpty() ? null : im; }catch(e2){ return null; } };
   const menu = Menu.buildFromTemplate([
     { label: 'Share link  (7 days)', click: () => { const im = load(); if(im) shareAndCopy(im); } },
@@ -1574,6 +1743,7 @@ ipcMain.on('shelf:share', (e, i) => {
 ipcMain.on('shelf:pin', (e, i) => {
   const it = shelf[i]; if(!it) return;
   if(it.clip){ shell.openPath(it.file); return; }    // "pin" on a clip plays it
+  if(it.gif){ openMediaPin(it.file); return; }
   try{
     const im = nativeImage.createFromPath(it.file);
     if(!im.isEmpty()) openPin(im);
@@ -1584,7 +1754,7 @@ ipcMain.on('shelf:drag', (e, i) => {
   const items = (i === 'all') ? shelf : (shelf[i] ? [shelf[i]] : []);
   const files = items.map(x => x.file).filter(f => { try{ return fs.existsSync(f); }catch(e2){ return false; } });
   if(!files.length) return;
-  let icon = nativeImage.createFromPath(isClip(files[0]) ? clipThumbPath(files[0]) : files[0]);
+  let icon = nativeImage.createFromPath(isClip(files[0]) || isGif(files[0]) ? clipThumbPath(files[0]) : files[0]);
   try{ icon = icon.resize({ height: 64 }); }catch(e2){}
   if(icon.isEmpty()) icon = trayImage();
   try{ e.sender.startDrag(files.length > 1 ? { files, icon } : { file: files[0], icon }); }
@@ -2352,6 +2522,7 @@ if(!app.requestSingleInstanceLock()){
     if(process.platform === 'darwin' && app.dock) app.dock.hide();   // tray-only
     // Prime the screen-capture pipeline so the first grab isn't a cold start.
     setTimeout(() => { desktopCapturer.getSources({ types:['screen'], thumbnailSize:{ width:1, height:1 } }).catch(() => {}); }, 600);
+    setTimeout(() => { repairShelfClips().catch(() => {}); }, 5000);
     // A first launch can carry a command too (someone scripting a cold start).
     const first = parseCli(process.argv);
     if(first) setTimeout(() => runCli(first), 900);

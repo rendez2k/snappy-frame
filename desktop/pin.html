@@ -43,9 +43,20 @@
   const $ = id => document.getElementById(id);
   let natW = 0, natH = 0, pct = 100;
 
+  let vid = null;
   window.snap.pinOnData(d => {
     natW = d.w; natH = d.h; pct = d.pct || 100;
-    $('img').src = d.dataUrl;
+    if(d.kind === 'video'){
+      // A pinned clip loops silently; Space pauses it.
+      vid = document.createElement('video'); vid.id = 'img';
+      vid.muted = true; vid.loop = true; vid.autoplay = true; vid.playsInline = true; vid.src = d.src;
+      $('img').replaceWith(vid); vid.play().catch(() => {});
+    } else $('img').src = d.kind === 'gif' ? d.src : d.dataUrl;
+    if(d.kind){   // a clip or GIF is already a file: Copy hands over the file, Save shows it
+      $('copy').title = 'Copy the file — paste it into a chat';
+      $('save').textContent = 'Folder'; $('save').title = 'Show the file in its folder';
+      $('share').hidden = true;
+    }
     $('scale').textContent = pct + '%';
   });
   window.snap.pinOnScale(p => { pct = p; $('scale').textContent = pct + '%'; });
@@ -65,6 +76,7 @@
 
   addEventListener('keydown', e => {
     if(e.key === 'Escape') window.snap.pinClose();
+    else if(e.key === ' ' && vid){ e.preventDefault(); if(vid.paused) vid.play().catch(() => {}); else vid.pause(); }
     else if(e.key === 'f' || e.key === 'F') document.body.classList.toggle('faded');
     else if(e.key === 'c' && (e.ctrlKey || e.metaKey)) window.snap.pinCopy();
     else if(e.key === '+' || e.key === '=') window.snap.pinScale(10);

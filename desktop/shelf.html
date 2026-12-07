@@ -125,9 +125,11 @@
       else { d.classList.add('noimg'); d.innerHTML = it.name; }
       if(it.clip){ const b = document.createElement('span'); b.className = 'clip'; b.textContent = '▶ clip'; d.appendChild(b);
         d.title = it.name + ' — drag into a chat, right-click to play or copy'; }
+      if(it.gif){ const b = document.createElement('span'); b.className = 'clip'; b.textContent = 'GIF'; d.appendChild(b);
+        d.title = it.name + ' — drag into a chat; it plays there'; }
       const x = document.createElement('button'); x.className = 'x'; x.textContent = '✕'; x.title = 'Remove from shelf';
       x.onclick = e => { e.stopPropagation(); window.snap.shelfRemove(it.i); };
-      const c = document.createElement('button'); c.className = 'c'; c.textContent = 'copy'; c.title = it.clip ? 'Copy the file — paste it into a chat' : 'Copy to clipboard';
+      const c = document.createElement('button'); c.className = 'c'; c.textContent = 'copy'; c.title = it.clip || it.gif ? 'Copy the file — paste it into a chat' : 'Copy to clipboard';
       c.onclick = e => { e.stopPropagation(); window.snap.shelfCopy(it.i); };
       const pn = document.createElement('button'); pn.className = 'pn'; pn.textContent = it.clip ? 'play' : 'pin'; pn.title = it.clip ? 'Play this clip' : 'Float this on top as a reference';
       pn.onclick = e => { e.stopPropagation(); window.snap.shelfPin(it.i); };

@@ -38,6 +38,8 @@
   .btn:disabled{opacity:.5;cursor:default}
   #hint{font-size:11px;color:var(--mut)}
   #hint kbd{font:600 10.5px ui-monospace,Consolas,monospace;border:1px solid var(--line);border-radius:4px;padding:0 4px;color:var(--ink)}
+  #snapf.hint{border-color:var(--acc);box-shadow:0 0 0 3px rgba(109,94,252,.3)}
+  #snapf.done{border-color:#3cb371;color:#9be3b5}
   label.chk{font-size:11.5px;color:var(--mut);display:flex;align-items:center;gap:6px;cursor:pointer}
 </style>
 </head>
@@ -55,12 +57,13 @@
   <div class="row">
     <button id="play" title="Play the selection (Space)">▶</button>
     <span id="times"></span>
+    <button class="btn" id="snapf" title="Save the frame under the playhead as a snap — it lands on the shelf and is copied (S)">📷 Snap frame</button>
     <span class="sp"></span>
     <label class="chk" title="Turn off to skip this window after recording; you can still trim from the shelf's right-click menu">
       <input type="checkbox" id="always"> Open after every recording</label>
   </div>
   <div class="row">
-    <span id="hint"><kbd>Space</kbd> play · <kbd>I</kbd> / <kbd>O</kbd> set start / end · <kbd>←</kbd> <kbd>→</kbd> one frame (<kbd>Shift</kbd> 1s) · <kbd>Enter</kbd> save</span>
+    <span id="hint"><kbd>Space</kbd> play · <kbd>I</kbd> / <kbd>O</kbd> set start / end · <kbd>←</kbd> <kbd>→</kbd> one frame (<kbd>Shift</kbd> 1s) · <kbd>S</kbd> snap frame · <kbd>Enter</kbd> save</span>
     <span class="sp"></span>
     <button class="btn danger" id="discard" title="Delete this clip (it goes to the Recycle Bin)">Delete clip</button>
     <button class="btn" id="keep" title="Keep the whole clip as it is (Esc)">Keep full</button>
@@ -130,6 +133,7 @@ async function cleanInput(input){
 setBusy(true, 'Loading…');
 const job = await window.snap.trimLoad();
 ext = job.ext; $('always').checked = job.always;
+if(job.frame){ $('snapf').classList.add('hint'); document.title = 'Snap a frame — Snappy Snap'; }
 blob = new Blob([job.bytes], { type: ext === 'webm' ? 'video/webm' : 'video/mp4' });
 v.src = URL.createObjectURL(blob);
 const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
@@ -166,6 +170,17 @@ function togglePlay(){
 }
 $('play').onclick = togglePlay;
 
+// The frame under the playhead, at the clip's full size, becomes an ordinary snap.
+function snapFrame(){
+  if(!v.videoWidth) return;
+  const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  window.snap.trimFrame(c.toDataURL('image/png'));
+  const b = $('snapf'); b.classList.remove('hint'); b.classList.add('done'); b.textContent = '✓ Snapped';
+  clearTimeout(snapFrame.t); snapFrame.t = setTimeout(() => { b.classList.remove('done'); b.textContent = '📷 Snap frame'; }, 1400);
+}
+$('snapf').onclick = snapFrame;
+
 // ---- timeline dragging -----------------------------------------------------
 const tAt = x => { const r = tl.getBoundingClientRect(); return clamp((x - r.left) / r.width, 0, 1) * dur; };
 let drag = null;
@@ -192,6 +207,7 @@ addEventListener('keydown', e => {
   else if(e.key === 'o' || e.key === 'O'){ b = clamp(t, a + 0.2, dur); paint(); }
   else if(e.key === 'ArrowLeft'){ e.preventDefault(); v.pause(); stopLoop(); seek(t - (e.shiftKey ? 1 : FRAME)); }
   else if(e.key === 'ArrowRight'){ e.preventDefault(); v.pause(); stopLoop(); seek(t + (e.shiftKey ? 1 : FRAME)); }
+  else if(e.key === 's' || e.key === 'S'){ snapFrame(); }
   else if(e.key === 'Home'){ seek(a); } else if(e.key === 'End'){ seek(b); }
   else if(e.key === 'Enter'){ $('save').click(); }
   else if(e.key === 'Escape'){ $('keep').click(); }

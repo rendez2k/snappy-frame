@@ -94,4 +94,8 @@ contextBridge.exposeInMainWorld('snap', {
   trimKeep: () => ipcRenderer.send('trim:keep'),
   trimDiscard: () => ipcRenderer.send('trim:discard'),
   trimAlways: (on) => ipcRenderer.send('trim:always', on),
+  trimFrame: (url) => ipcRenderer.send('trim:frame', url),
+  // hidden clip worker (GIF maker)
+  workLoad: () => ipcRenderer.invoke('work:load'),
+  workDone: (res) => ipcRenderer.send('work:done', res),
 });

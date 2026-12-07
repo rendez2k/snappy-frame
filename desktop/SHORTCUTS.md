@@ -1,6 +1,6 @@
 # Snappy Snap — every shortcut
 
-Version 0.31.0. Everything in the first table is editable in **Settings…**
+Version 0.32.0. Everything in the first table is editable in **Settings…**
 (tray icon → Settings). The rest are fixed.
 
 On a Mac build, `Ctrl` means `Cmd`.
@@ -100,8 +100,24 @@ Clips stop on their own at the limit in Settings (20 seconds unless you change
 it; "No limit" still stops at 10 minutes). Picking a limit from the bar also
 makes it the new default. They save as MP4 next to your snaps, land on the
 shelf with a ▶ badge, and the file is copied, so `Ctrl+V` in Slack, Teams or a
-chat attaches it. On the shelf: right-click to play, copy or **Trim…**, or drag
-it straight into a chat.
+chat attaches it, or drag it off the shelf straight into a chat. Clips are
+saved as standard MP4s, so WhatsApp and other strict apps take them.
+
+### A clip on the shelf — right-click
+
+| Item | What it does |
+|---|---|
+| **Play** | Open it in your video player |
+| **Pin on top (loops)** | Float it over everything, playing on a silent loop — `Space` pauses, scroll to resize, `Esc` closes |
+| **Trim…** | Cut the start and end (below) |
+| **Snap a frame…** | Pick a moment and save it as a picture — then every picture action (share link, pin, copy text, Google Photos) works on it |
+| **Copy file** | Paste it into a chat as an attachment |
+| **Copy as GIF** | Makes a GIF beside the clip and copies it — GIFs play inline in Slack, Teams, GitHub and email. It goes on the shelf with a GIF badge |
+| **Upload to Google Photos** | Sends the clip to your album |
+| **Open with…** / **Show in folder** / **Remove from shelf** | As for pictures |
+
+A GIF on the shelf has **Copy file**, **Pin on top** (it animates), **Upload to
+Google Photos**, **Open with…**, **Show in folder** and **Remove from shelf**.
 
 ## Trimming a clip
 
@@ -117,6 +133,7 @@ shelf's right-click menu.
 | `I` / `O` | Start / end at the playhead |
 | `←` / `→` | One frame back / forward (`Shift`: one second) |
 | `Home` / `End` | Jump to the start / end handle |
+| `S` | **Snap frame** — the frame under the playhead becomes a snap (saved, on the shelf, copied) |
 | `Enter` | **Save trimmed** — replaces the clip (the original goes to the Recycle Bin) |
 | `Esc` | **Keep full** — leave the clip as it was |
 | **Delete clip** | Throw it away (Recycle Bin) |
